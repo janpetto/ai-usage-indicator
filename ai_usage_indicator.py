@@ -10,6 +10,7 @@ Codex data is read passively from the rollout logs it writes under
 from __future__ import annotations
 
 import json
+import math
 import os
 import select
 import shutil
@@ -42,6 +43,20 @@ AUTOSTART_FILE = Path(GLib.get_user_config_dir()) / "autostart" / f"{APP_ID}.des
 # recomputed timestamp is under a second.
 WINDOW_DRIFT_SECONDS = 120
 
+# Size the ring is drawn at. Every panel scales it down to its own icon size,
+# so this only has to be large enough that the digits stay sharp on a HiDPI
+# screen.
+ICON_SIZE = 64
+
+# Bumped whenever the drawing changes. It is part of the icon name, and a host
+# that caches icons by name would otherwise keep showing the old picture.
+ICON_REVISION = 2
+
+# Desktops whose panel draws the AppIndicator label next to the icon. Plasma
+# exports the property and never draws it, so there the numbers have to go into
+# the icon itself.
+LABEL_CAPABLE_DESKTOPS = ("gnome", "unity", "cinnamon", "mate", "budgie", "pantheon")
+
 DEFAULT_CONFIG = {
     # How often to refresh, in seconds. Each Claude refresh spawns the CLI for
     # about 1.5s and costs no tokens.
@@ -52,6 +67,9 @@ DEFAULT_CONFIG = {
     # Percentage a window must reach before it appears in the panel label.
     # null means "the lowest entry in thresholds".
     "label_min_percent": None,
+    # Where the figures go: "label" next to the icon, "icon" as digits inside
+    # the ring for panels that drop the label, "auto" decides by desktop.
+    "panel_readout": "auto",
     "show_codex": True,
     # Codex figures older than this are shown greyed out and ignored for alerts.
     "codex_stale_minutes": 60,
@@ -100,6 +118,16 @@ def resolve_cli(name: str) -> str:
     if found is None:
         raise FileNotFoundError(f"{name} nicht gefunden")
     return found
+
+
+def resolve_panel_readout(configured: str) -> str:
+    """Decide whether the figures can live in the panel label."""
+    if configured in ("label", "icon"):
+        return configured
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
+    if any(known in name for name in desktops for known in LABEL_CAPABLE_DESKTOPS):
+        return "label"
+    return "icon"
 
 
 GREEN = (0.18, 0.63, 0.26)
@@ -599,35 +627,72 @@ def normalise_codex(payload: dict, stale_minutes: int) -> dict:
 # --------------------------------------------------------------------------
 
 
-def render_icon(percent: float, colour, generation: int) -> str:
-    """Draw a progress ring and return the icon name for the theme path."""
-    size = 22
+def purge_stale_icons() -> None:
+    """Drop the icons an earlier revision drew; those names never come back."""
+    for icon in ICON_DIR.glob("usage-*.png"):
+        if not icon.name.startswith(f"usage-{ICON_REVISION}-"):
+            icon.unlink(missing_ok=True)
+
+
+def render_icon(percent: float, colour, show_percent: bool) -> str:
+    """Draw a progress ring and return the icon name for the theme path.
+
+    The name spells out what the picture shows. AppIndicator only reloads when
+    the name changes, and Plasma caches by name as well - so a reading that has
+    not moved costs no redraw, and one that has can never be served stale.
+    """
+    value = round(max(0.0, min(percent, 100.0)))
+    name = f"usage-{ICON_REVISION}-{value}{'-n' if show_percent else ''}"
     ICON_DIR.mkdir(parents=True, exist_ok=True)
-    # AppIndicator only reloads when the icon *name* changes, so rotate names.
-    name = f"usage-{generation % 8}"
+
+    size = ICON_SIZE
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
     ctx = cairo.Context(surface)
 
     centre = size / 2
-    radius = centre - 2.5
-    ctx.set_line_width(3.0)
+    stroke = size * 0.14
+    radius = centre - stroke / 2 - size * 0.03
+    ctx.set_line_width(stroke)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
 
     ctx.set_source_rgba(*GREY, 0.35)
-    ctx.arc(centre, centre, radius, 0, 2 * 3.141592653589793)
+    ctx.arc(centre, centre, radius, 0, 2 * math.pi)
     ctx.stroke()
 
-    fraction = max(0.0, min(percent, 100.0)) / 100.0
+    fraction = value / 100.0
     if fraction > 0:
-        start = -3.141592653589793 / 2
+        start = -math.pi / 2
         ctx.set_source_rgb(*colour)
-        ctx.arc(centre, centre, radius, start, start + fraction * 2 * 3.141592653589793)
+        ctx.arc(centre, centre, radius, start, start + fraction * 2 * math.pi)
         ctx.stroke()
 
-    if percent >= 100:
+    if show_percent:
+        # The panel label is the natural place for this number; where the panel
+        # refuses to draw one, it goes inside the ring instead. Same colour as
+        # the ring, because a fixed black or white would lose against one of
+        # the two panel themes.
+        text = str(value)
+        # The hole inside the ring, with enough air left that the digits do not
+        # touch the stroke - a box roughly inscribed in it.
+        clear = radius - stroke / 2
+        max_width, max_height = clear * 1.7, clear * 1.15
+        ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(max_height)
+        extents = ctx.text_extents(text)
+        if extents.width > max_width:
+            # Three digits never fit at full size; shrink to the widest that does.
+            ctx.set_font_size(max_height * max_width / extents.width)
+            extents = ctx.text_extents(text)
+        ctx.set_source_rgb(*colour)
+        ctx.move_to(
+            centre - extents.width / 2 - extents.x_bearing,
+            centre - extents.height / 2 - extents.y_bearing,
+        )
+        ctx.show_text(text)
+    elif value >= 100:
         # Solid centre dot: the window is exhausted.
         ctx.set_source_rgb(*colour)
-        ctx.arc(centre, centre, 3.0, 0, 2 * 3.141592653589793)
+        ctx.arc(centre, centre, size * 0.14, 0, 2 * math.pi)
         ctx.fill()
 
     surface.write_to_png(str(ICON_DIR / f"{name}.png"))
@@ -643,7 +708,7 @@ class UsageIndicator:
     def __init__(self, config: dict):
         self.config = config
         self.state = load_state()
-        self.generation = 0
+        self.readout = resolve_panel_readout(config.get("panel_readout", "auto"))
         self.snapshot: dict = {
             "claude": None,
             "codex": None,
@@ -655,6 +720,7 @@ class UsageIndicator:
         self._wake = threading.Event()
 
         ICON_DIR.mkdir(parents=True, exist_ok=True)
+        purge_stale_icons()
         Notify.init("AI Usage")
 
         self.indicator = AppIndicator.Indicator.new(
@@ -663,6 +729,7 @@ class UsageIndicator:
             AppIndicator.IndicatorCategory.SYSTEM_SERVICES,
         )
         self.indicator.set_icon_theme_path(str(ICON_DIR))
+        self.indicator.set_title("AI Usage")
         self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
         self.menu = Gtk.Menu()
         self.indicator.set_menu(self.menu)
@@ -746,29 +813,55 @@ class UsageIndicator:
         return windows
 
     def update_icon(self) -> None:
-        claude = self.snapshot.get("claude")
-        codex = self.snapshot.get("codex")
+        error = self.snapshot.get("error")
 
-        if self.snapshot.get("error") and not claude:
+        if error and not self.snapshot.get("claude"):
             self.indicator.set_icon_full("dialog-warning", "AI Usage: Fehler")
-            self.indicator.set_label("AI ?", "AI 00%")
+            self.indicator.set_title(f"AI Usage \u2014 {error}")
+            self._set_label("AI ?")
             return
 
-        alerting = [w["percent"] for w in self._all_windows() if w["alerting"]]
-        worst = max(alerting) if alerting else 0.0
-
-        self.generation += 1
-        name = render_icon(worst, severity_color(worst), self.generation)
-        self.indicator.set_icon_full(name, f"AI Usage: {worst:.0f}%")
+        alerting = [w for w in self._all_windows() if w["alerting"]]
+        worst = max((w["percent"] for w in alerting), default=0.0)
 
         # Only windows that have actually reached the first alert level earn a
         # spot in the panel; the rest of the time the ring alone is enough. A
         # provider left idle all day therefore costs no panel width at all.
         floor = self.label_floor()
-        hot = [w for w in self._all_windows() if w["alerting"] and w["percent"] >= floor]
-        hot.sort(key=lambda w: w["percent"], reverse=True)
-        label = " \u00b7 ".join(f"{w['tag']} {w['percent']:.0f}%" for w in hot)
-        self.indicator.set_label(label, "cx 5h 100% \u00b7 7d Sonnet 100%")
+        hot = sorted(
+            (w for w in alerting if w["percent"] >= floor),
+            key=lambda w: w["percent"],
+            reverse=True,
+        )
+
+        name = render_icon(
+            worst, severity_color(worst), self.readout == "icon" and bool(hot)
+        )
+        self.indicator.set_icon_full(name, f"AI Usage: {worst:.0f}%")
+        self.indicator.set_title(self._summary())
+        self._set_label(" \u00b7 ".join(f"{w['tag']} {w['percent']:.0f}%" for w in hot))
+
+    def _set_label(self, text: str) -> None:
+        """Put the figures beside the icon, where the panel draws them.
+
+        In icon mode the worst figure already sits inside the ring; setting the
+        label too would only duplicate it on a panel that honours both.
+        """
+        if self.readout == "label":
+            self.indicator.set_label(text, "cx 5h 100% \u00b7 7d Sonnet 100%")
+
+    def _summary(self) -> str:
+        """The hover text: every window, not just the ones above the floor.
+
+        Plasma shows an item's title on hover, so this is where the breakdown
+        goes that neither the ring nor a missing label can carry.
+        """
+        windows = sorted(self._all_windows(), key=lambda w: w["percent"], reverse=True)
+        if not windows:
+            return "AI Usage"
+        return "AI Usage \u2014 " + " \u00b7 ".join(
+            f"{w['tag']} {w['percent']:.0f}%" for w in windows
+        )
 
     def rebuild_menu(self) -> None:
         for child in self.menu.get_children():

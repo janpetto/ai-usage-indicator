@@ -1,6 +1,6 @@
 # AI Usage Indicator
 
-GNOME tray indicator for **Claude Code** and **OpenAI Codex** rate limits: 5-hour
+Tray indicator for **Claude Code** and **OpenAI Codex** rate limits: 5-hour
 window, weekly windows, per-model windows, and Claude's **extra credits** —
 with desktop notifications before you run into a wall.
 
@@ -39,6 +39,15 @@ python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 gir1.
 Tray icons on GNOME need the AppIndicator extension (`ubuntu-appindicators@ubuntu.com`),
 which Ubuntu enables out of the box.
 
+Arch / KDE Plasma 6:
+
+```sh
+pacman -S python-gobject python-cairo gtk3 libayatana-appindicator libnotify
+```
+
+Plasma speaks the StatusNotifierItem protocol itself, so there is no extension
+to install or enable.
+
 ## Run
 
 ```sh
@@ -68,6 +77,16 @@ Hottest window first. A provider you have not touched all day stays below the
 floor and costs no panel width at all, and stale Codex figures never appear no
 matter how high they are.
 
+That label is an AppIndicator extension to the tray protocol, and Plasma is one
+of the panels that exports the property but never draws it. So on KDE the worst
+figure goes *inside* the ring instead:
+
+![ring with the figure inside](docs/ring-kde.png)
+
+and hovering the icon gives the full breakdown that no longer fits anywhere
+else. `panel_readout` chooses between the two; `auto` decides by
+`XDG_CURRENT_DESKTOP` and gets GNOME and Plasma right by itself.
+
 The menu breaks out every window with its percentage and reset countdown, plus
 Claude's extra-credit spend and Codex's individual spend limit.
 
@@ -90,6 +109,7 @@ Claude's extra-credit spend and Codex's individual spend limit.
 | `poll_interval_seconds` | `180` | Refresh interval |
 | `thresholds` | `[80, 95, 100]` | Percentages that raise a notification |
 | `label_min_percent` | `null` | Percentage a window needs to show in the panel label; `null` uses the lowest threshold |
+| `panel_readout` | `"auto"` | `label` puts the figures next to the icon, `icon` draws the worst one inside the ring, `auto` picks by desktop |
 | `show_codex` | `true` | Show the Codex section at all |
 | `codex_stale_minutes` | `60` | Older Codex data is greyed out and never alerts |
 | `extra_credit_notify_cooldown_seconds` | `900` | Minimum gap between extra-credit warnings |
@@ -101,15 +121,19 @@ the last credit balance, so a restart does not re-fire everything.
 
 ## Troubleshooting
 
-No icon in the panel:
+No icon in the panel — on GNOME the extension is the usual culprit, everywhere
+else the watcher tells you whether the item ever registered:
 
 ```sh
-gnome-extensions info ubuntu-appindicators@ubuntu.com      # must be ENABLED
+gnome-extensions info ubuntu-appindicators@ubuntu.com      # GNOME only, must be ENABLED
 gdbus call --session --dest org.kde.StatusNotifierWatcher \
   --object-path /StatusNotifierWatcher \
   --method org.freedesktop.DBus.Properties.Get \
   org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems   # must list ai_usage_indicator
 ```
+
+Figures missing next to the icon: the panel is dropping the label. Set
+`"panel_readout": "icon"` to move the worst one into the ring.
 
 Codex shows "nicht angemeldet":
 
