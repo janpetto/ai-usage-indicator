@@ -105,11 +105,15 @@ def _cli_search_dirs() -> list[Path]:
 
 def extend_path() -> None:
     parts = os.environ.get("PATH", os.defpath).split(os.pathsep)
-    for directory in _cli_search_dirs():
-        entry = str(directory)
-        if entry not in parts and directory.is_dir():
-            parts.append(entry)
-    os.environ["PATH"] = os.pathsep.join(parts)
+    user_parts = [
+        str(directory)
+        for directory in _cli_search_dirs()
+        if directory.is_dir() and str(directory) not in parts
+    ]
+    # User-installed CLIs must beat distro packages already present in GNOME's
+    # bare PATH. Keep the inherited order behind them so child processes still
+    # see every system tool.
+    os.environ["PATH"] = os.pathsep.join(user_parts + parts)
 
 
 def resolve_cli(name: str) -> str:
