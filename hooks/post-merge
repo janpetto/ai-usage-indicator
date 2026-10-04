@@ -1,0 +1,19 @@
+#!/bin/sh
+# Restart a running indicator after `git pull` on main, so it picks up the new code.
+
+[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || exit 0
+
+script="$(git rev-parse --show-toplevel)/ai_usage_indicator.py"
+pid=$(pgrep -f -o "^[^ ]*python[^ ]* $script") || exit 0
+
+# Relaunch with the same interpreter and arguments the running instance used.
+cmd=$(ps -o args= -p "$pid")
+
+kill -INT "$pid"  # SIGINT runs on_quit, which saves alert state
+while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+
+# Don't leak the hook's git environment into the indicator.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+
+setsid sh -c "exec $cmd" >/dev/null 2>&1 </dev/null &
+echo "ai-usage-indicator restarted"

@@ -57,6 +57,12 @@ python3 ai_usage_indicator.py
 Tick **"Beim Anmelden starten"** in the menu to install
 `~/.config/autostart/ai-usage-indicator.desktop`.
 
+To have `git pull` on `main` restart a running indicator with the new code:
+
+```sh
+git config core.hooksPath hooks
+```
+
 ## What the panel shows
 
 A progress ring coloured by the worst active window (green < 60 %, yellow < 85 %,
