@@ -12,16 +12,20 @@ Every ready-made alternative either skips Codex or reads your OAuth tokens out o
 `~/.claude/.credentials.json` and `~/.codex/auth.json`. This one never touches a
 credential:
 
-* **Claude Code** — spawns the CLI and sends it a `get_usage` control request over
-  the stream-JSON protocol. `claude` talks to Anthropic with its own credential and
-  hands back structured data. Takes ~1.5s and costs **no tokens**.
+* **Claude Code** — runs the built-in `/usage` command in safe mode without
+  saving a session. It reads `usage_report.rate_limits` from the assistant
+  event. If the CLI can't provide a usable report, the indicator retries
+  with the older `get_usage` control request within the same timeout.
 * **OpenAI Codex** — spawns `codex app-server` and calls `account/rateLimits/read`
   over JSON-RPC. Same deal: the CLI holds the credential, not this process. This
-  also reports `individualLimit`, Codex's own spend allowance. Requires
-  `codex login` once; until then the indicator falls back to the
+  reads all returned quota windows, the individual spend allowance and
+  available limit resets when reported. Requires `codex login` once.
+  When the live request fails the indicator falls back to the
   `rate_limits` snapshots Codex writes into `~/.codex/sessions/**/*.jsonl`, which
   are only as fresh as your last Codex session. Data older than
   `codex_stale_minutes` is greyed out and never raises an alert.
+
+See [subscription usage sources](docs/usage-sources.md) for protocol details.
 
 The Codex figures are **account-wide**, not CLI-specific. If you drive Codex
 through another client on the same ChatGPT account — [Pi](https://github.com/earendil-works/pi),
@@ -93,6 +97,8 @@ and hovering the icon gives the full breakdown that no longer fits anywhere
 else. `panel_readout` chooses between the two; `auto` decides by
 `XDG_CURRENT_DESKTOP` and gets GNOME and Plasma right by itself.
 
+Codex labels follow the duration reported by the CLI. A weekly-only account
+shows `cx 7d`. Additional quotas include their name or ID, e.g. `cx Spark 5h`.
 The menu breaks out every window with its percentage and reset countdown, plus
 Claude's extra-credit spend and Codex's individual spend limit.
 
@@ -147,18 +153,22 @@ Codex shows "nicht angemeldet":
 codex login
 ```
 
-Check the raw data the indicator sees:
+Check the Claude report and the older fallback separately.
+
+```sh
+claude -p /usage --verbose --output-format stream-json --no-session-persistence --safe-mode \
+  | jq 'select(.type == "assistant") | .usage_report.rate_limits'
+```
 
 ```sh
 echo '{"type":"control_request","request_id":"1","request":{"subtype":"get_usage"}}' \
   | claude --print --verbose --input-format stream-json --output-format stream-json | jq
 ```
 
+Check the live Codex result from the repository directory.
+
 ```sh
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"p","title":"p","version":"0"}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}' \
-  | codex app-server
+python3 -c 'import ai_usage_indicator as app; app.extend_path(); print(app.fetch_codex_live(30))'
 ```
 
 ## License

@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Tray indicator for Claude Code and OpenAI Codex usage limits.
-
-Claude Code data comes from the CLI's own `get_usage` control request, so this
-process never touches a credential: `claude` talks to Anthropic with its own.
-Codex data is read passively from the rollout logs it writes under
-~/.codex/sessions, which means it is only as fresh as the last Codex session.
-"""
+"""Tray indicator for Claude Code and Codex limits using each CLI's own login."""
 
 from __future__ import annotations
 
@@ -241,29 +235,21 @@ CONTROL_REQUEST = json.dumps(
 )
 
 
-def fetch_claude(timeout: int) -> dict:
-    """Ask the Claude Code CLI for its own rate-limit view.
-
-    Returns the `rate_limits` object. Raises on any failure.
-    """
+def _claude_usage(timeout: float, *, legacy: bool) -> dict:
+    args = (
+        ["--input-format", "stream-json"] if legacy
+        else ["--no-session-persistence", "--safe-mode", "/usage"]
+    )
     proc = subprocess.run(
-        [
-            resolve_cli("claude"),
-            "--print",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-        ],
-        input=CONTROL_REQUEST + "\n",
+        [resolve_cli("claude"), "--print", "--verbose", "--output-format", "stream-json", *args],
+        input=CONTROL_REQUEST + "\n" if legacy else "",
         capture_output=True,
         text=True,
         timeout=timeout,
         cwd=str(Path.home()),
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout).strip()[:300] or "claude failed")
+        raise RuntimeError(proc.stderr.strip()[:300] or "claude failed")
 
     for line in proc.stdout.splitlines():
         line = line.strip()
@@ -273,17 +259,41 @@ def fetch_claude(timeout: int) -> dict:
             message = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if message.get("type") != "control_response":
+        if not isinstance(message, dict):
             continue
-        response = message.get("response", {})
-        if response.get("subtype") != "success":
-            raise RuntimeError(str(response.get("error", "control request rejected"))[:300])
-        payload = response.get("response", {})
-        if not payload.get("rate_limits_available"):
-            raise RuntimeError("no rate limit data (API key auth or third-party provider?)")
-        return payload.get("rate_limits") or {}
+        if not legacy and message.get("type") == "assistant":
+            payload = message.get("usage_report")
+        elif legacy and message.get("type") == "control_response":
+            response = message.get("response") or {}
+            if response.get("subtype") != "success":
+                raise RuntimeError(str(response.get("error", "control request rejected"))[:300])
+            payload = response.get("response") or {}
+            if not payload.get("rate_limits_available"):
+                raise RuntimeError("no rate limit data (API key auth or third-party provider?)")
+        else:
+            continue
+        rates = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if not isinstance(rates, dict):
+            continue
+        rows = rates.get("limits")
+        if rows and isinstance(rows, list) and all(
+            isinstance(row, dict) and isinstance(row.get("percent"), (float, int))
+            for row in rows
+        ):
+            return rates
+        if not rows and (rates.get("five_hour") or rates.get("seven_day")):
+            return rates
 
-    raise RuntimeError("no control_response in CLI output")
+    raise RuntimeError("no rate limit windows in Claude response")
+
+
+def fetch_claude(timeout: int) -> dict:
+    """Prefer the structured /usage report, reserving time for older CLIs."""
+    deadline = time.monotonic() + timeout
+    try:
+        return _claude_usage(timeout / 2, legacy=False)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return _claude_usage(max(0, deadline - time.monotonic()), legacy=True)
 
 
 class CodexAuthError(RuntimeError):
@@ -342,27 +352,31 @@ def fetch_codex_live(timeout: int) -> dict:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
         cwd=str(Path.home()),
     )
     deadline = time.monotonic() + timeout
+    pending = bytearray()
 
     def send(request: str) -> None:
-        proc.stdin.write(request + "\n")
+        proc.stdin.write((request + "\n").encode())
         proc.stdin.flush()
 
     def await_id(wanted: int) -> dict:
         """Read responses until the one we asked for arrives."""
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("codex app-server timed out")
-            if not select.select([proc.stdout], [], [], remaining)[0]:
-                raise TimeoutError("codex app-server timed out")
-            line = proc.stdout.readline()
-            if not line:
-                raise RuntimeError("codex app-server closed the connection")
+            # A notification and reply can arrive in one read. Drain complete
+            # lines before select(), which only sees bytes still in the pipe.
+            while b"\n" not in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                    raise TimeoutError("codex app-server timed out")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("codex app-server closed the connection")
+                pending.extend(chunk)
+            end = pending.index(b"\n") + 1
+            line = pending[:end]
+            del pending[:end]
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
@@ -374,7 +388,9 @@ def fetch_codex_live(timeout: int) -> dict:
         # The request must follow a completed handshake, so wait for its reply
         # rather than writing both at once.
         send(CODEX_INIT)
-        await_id(1)
+        if "error" in await_id(1):
+            raise RuntimeError("codex app-server initialization failed")
+        send(json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
         # Immediately after the handshake the server sometimes reports the
         # account as unauthenticated because it has not finished loading the
         # stored token. That clears within a moment, so give it one retry.
@@ -390,6 +406,8 @@ def fetch_codex_live(timeout: int) -> dict:
             time.sleep(0.5)
     finally:
         proc.kill()
+        proc.stdin.close()
+        proc.stdout.close()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -407,10 +425,23 @@ def fetch_codex_live(timeout: int) -> dict:
             raise CodexAuthError(detail)
         raise RuntimeError(detail[:200])
 
-    windows = _find_windows(message.get("result"))
-    if not windows:
+    result = message.get("result") or {}
+    buckets = {
+        limit_id: snapshot
+        for limit_id, snapshot in (result.get("rateLimitsByLimitId") or {}).items()
+        if isinstance(snapshot, dict) and (snapshot.get("primary") or snapshot.get("secondary"))
+    }
+    # The legacy field generally duplicates the default bucket.
+    limits = _find_windows(result)
+    if not buckets and not limits:
         raise RuntimeError("no rate limit windows in app-server response")
-    return {"limits": windows, "observed_at": time.time(), "live": True}
+    return {
+        "limits": limits,
+        "buckets": buckets,
+        "reset_credits": (result.get("rateLimitResetCredits") or {}).get("availableCount"),
+        "observed_at": time.time(),
+        "live": True,
+    }
 
 
 def _tail_lines(path: Path, max_bytes: int = 512 * 1024) -> list[str]:
@@ -505,14 +536,17 @@ def normalise_claude(rate_limits: dict) -> dict:
     for limit in rate_limits.get("limits") or []:
         kind = limit.get("kind")
         name = labels.get(kind, kind or "Limit")
-        scope = (limit.get("scope") or {}).get("model") or {}
+        scope = limit.get("scope") or {}
+        model = (scope.get("model") or {}).get("display_name") or ""
+        surface = (scope.get("surface") or {}).get("display_name") or ""
+        label = " · ".join(filter(None, (model, surface)))
         tag = tags.get(kind, "?")
-        if kind == "weekly_scoped" and scope.get("display_name"):
-            name = f"Woche ({scope['display_name']})"
-            tag = f"7d {scope['display_name']}"
+        if label:
+            name = f"{name} ({label})"
+            tag = f"{tag} {label}"
         windows.append(
             {
-                "key": f"claude:{kind}:{scope.get('display_name') or ''}",
+                "key": f"claude:{kind}:{model}" + (f":{surface}" if surface else ""),
                 "name": name,
                 "tag": tag,
                 "percent": float(limit.get("percent") or 0),
@@ -545,15 +579,20 @@ def normalise_claude(rate_limits: dict) -> dict:
 
     extra = rate_limits.get("extra_usage") or {}
     credits = None
-    if extra.get("is_enabled"):
-        places = extra.get("decimal_places", 2)
-        divisor = 10**places
+    if extra.get("is_enabled") and extra.get("used_credits") is not None:
+        divisor = 10 ** extra.get("decimal_places", 2)
+        used = extra["used_credits"]
+        monthly = extra.get("monthly_limit")
+        percent = extra.get("utilization")
+        if percent is None and monthly:
+            percent = 100 * used / monthly
         credits = {
-            "used": (extra.get("used_credits") or 0) / divisor,
-            "limit": (extra.get("monthly_limit") or 0) / divisor,
-            "used_minor": extra.get("used_credits") or 0,
+            "used": used / divisor,
+            "limit": monthly / divisor if monthly is not None else None,
+            "used_minor": used,
+            "divisor": divisor,
             "currency": extra.get("currency") or "USD",
-            "percent": float(extra.get("utilization") or 0),
+            "percent": float(percent or 0),
             "spend_limit_reached": bool(extra.get("spend_limit_reached")),
         }
 
@@ -561,7 +600,7 @@ def normalise_claude(rate_limits: dict) -> dict:
 
 
 def _codex_reset(value) -> datetime | None:
-    """Rollout logs store epoch seconds, the app-server an ISO timestamp."""
+    """Accept both Unix seconds and ISO timestamps from Codex."""
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -569,42 +608,55 @@ def _codex_reset(value) -> datetime | None:
     return parse_iso(value)
 
 
-def normalise_codex(payload: dict, stale_minutes: int) -> dict:
-    limits = payload["limits"]
-    live = payload.get("live", False)
-    age_minutes = (time.time() - payload["observed_at"]) / 60
-    # Live readings are current by definition; only the log fallback can age out.
-    stale = (not live) and age_minutes > stale_minutes
-
+def _codex_windows(limit_id: str, limits: dict, stale: bool) -> list[dict]:
+    # Preserve the default bucket's existing alert records across upgrades.
+    prefix = "codex" if limit_id == "codex" else f"codex:{limit_id}"
+    label = "" if limit_id == "codex" else _pick(limits, "limitName", "limit_name") or limit_id
     windows = []
     for key in ("primary", "secondary"):
         entry = limits.get(key)
         if not entry:
             continue
-        window_minutes = _pick(entry, "window_minutes", "windowMinutes", "windowDurationMins") or 0
-        if window_minutes >= 1440:
-            name = f"{round(window_minutes / 1440)}-Tage-Fenster"
-        elif window_minutes:
-            name = f"{round(window_minutes / 60)}-Stunden-Fenster"
+        minutes = _pick(entry, "window_minutes", "windowMinutes", "windowDurationMins")
+        if not minutes:
+            minutes = 300 if key == "primary" else 10080
+        if minutes % 1440 == 0:
+            name, tag = f"{minutes // 1440}-Tage-Fenster", f"{minutes // 1440}d"
+        elif minutes % 60 == 0:
+            name, tag = f"{minutes // 60}-Stunden-Fenster", f"{minutes // 60}h"
         else:
-            name = "5-Stunden-Fenster" if key == "primary" else "Wochen-Fenster"
+            name, tag = f"{minutes}-Minuten-Fenster", f"{minutes}m"
         windows.append(
             {
-                "key": f"codex:{key}",
-                "name": name,
-                "tag": "cx 5h" if key == "primary" else "cx 7d",
+                "key": f"{prefix}:{key}",
+                "name": f"{label} · {name}" if label else name,
+                "tag": f"cx {label} {tag}" if label else f"cx {tag}",
                 "percent": float(_pick(entry, "used_percent", "usedPercent") or 0),
                 "resets_at": _codex_reset(_pick(entry, "resets_at", "resetsAt")),
-                "is_session": key == "primary",
+                "is_session": minutes < 1440,
                 # Stale figures must never trigger an alert.
                 "alerting": not stale,
             }
         )
 
+    return windows
+
+
+def normalise_codex(payload: dict, stale_minutes: int) -> dict:
+    live = payload.get("live", False)
+    age_minutes = (time.time() - payload["observed_at"]) / 60
+    stale = not live and age_minutes > stale_minutes
+    limits = payload.get("limits") or {}
+    buckets = payload.get("buckets") or {(_pick(limits, "limitId", "limit_id") or "codex"): limits}
+    windows = []
+    for limit_id, snapshot in buckets.items():
+        windows.extend(_codex_windows(limit_id, snapshot, stale))
+
     # Codex's answer to Claude's extra credits: a spend allowance with its own
     # reset. Only the app-server reports it; the rollout logs do not.
     quota = None
-    individual = limits.get("individualLimit") or {}
+    account = buckets.get("codex") or limits
+    individual = account.get("individualLimit") or limits.get("individualLimit") or {}
     if individual.get("limit") is not None:
         try:
             quota = {
@@ -622,7 +674,8 @@ def normalise_codex(payload: dict, stale_minutes: int) -> dict:
         "age_minutes": age_minutes,
         "live": live,
         "quota": quota,
-        "spend_limit_reached": bool(limits.get("spendControlReached")),
+        "spend_limit_reached": any(b.get("spendControlReached") for b in [limits, *buckets.values()]),
+        "reset_credits": payload.get("reset_credits"),
     }
 
 
@@ -885,11 +938,14 @@ class UsageIndicator:
             if credits:
                 self.menu.append(Gtk.SeparatorMenuItem())
                 symbol = "\u20ac" if credits["currency"] == "EUR" else credits["currency"]
-                self._gauge_row(
-                    "Extra Credits",
-                    credits["percent"],
-                    f"{credits['used']:.2f} / {credits['limit']:.2f} {symbol}",
-                )
+                if credits["limit"] is None:
+                    self._note(f"Extra Credits: {credits['used']:.2f} {symbol}")
+                else:
+                    self._gauge_row(
+                        "Extra Credits",
+                        credits["percent"],
+                        f"{credits['used']:.2f} / {credits['limit']:.2f} {symbol}",
+                    )
                 if credits["spend_limit_reached"]:
                     self._note("\u26a0  Ausgabelimit erreicht")
         else:
@@ -923,6 +979,8 @@ class UsageIndicator:
                     )
                 if codex.get("spend_limit_reached"):
                     self._note("\u26a0  Ausgabelimit erreicht")
+                if codex.get("reset_credits") is not None:
+                    self._note(f"Verfügbare Limit-Resets: {codex['reset_credits']}")
                 if hint:
                     self._note(hint)
             else:
@@ -1043,7 +1101,12 @@ class UsageIndicator:
         # Drop windows a source no longer reports at all. Sources that failed to
         # answer this round are left alone, so a hiccup does not re-arm alerts.
         live = {w["key"] for w in self._windows_of(snapshot)}
-        answered = tuple(f"{s}:" for s in ("claude", "codex") if snapshot.get(s))
+        # A rollout log represents a single bucket. Keep the alerts for other
+        # buckets until the next complete live response.
+        answered = tuple(
+            f"{s}:" for s in ("claude", "codex")
+            if snapshot.get(s) and snapshot[s].get("live", True)
+        )
         for stale_key in [
             k for k in fired if k.startswith(answered) and k not in live
         ]:
@@ -1082,13 +1145,14 @@ class UsageIndicator:
             return True
 
         symbol = "€" if credits["currency"] == "EUR" else credits["currency"]
-        delta = (credits["used_minor"] - previous) / 100
+        delta = (credits["used_minor"] - previous) / credits["divisor"]
+        total = f"{credits['used']:.2f} {symbol}"
+        if credits["limit"] is not None:
+            total += f" von {credits['limit']:.2f} {symbol} ({credits['percent']:.0f} %)"
         self.state["credits_notified_at"] = now
         self._notify(
             "Claude Code verbraucht Extra Credits",
-            f"+{delta:.2f} {symbol} seit der letzten Prüfung – "
-            f"insgesamt {credits['used']:.2f} von {credits['limit']:.2f} {symbol} "
-            f"({credits['percent']:.0f} %).",
+            f"+{delta:.2f} {symbol} seit der letzten Prüfung – insgesamt {total}.",
             urgent=True,
         )
         return True

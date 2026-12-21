@@ -11,6 +11,15 @@ from unittest import mock
 import ai_usage_indicator as app
 
 
+def run_with_cli(name, script, fetch):
+    with tempfile.TemporaryDirectory() as directory:
+        cli = Path(directory) / name
+        cli.write_text("#!/usr/bin/env python3\nimport json, sys\n" + script)
+        cli.chmod(0o700)
+        with mock.patch.dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"]):
+            return fetch(5)
+
+
 class CliPathTests(unittest.TestCase):
     def test_user_cli_directory_takes_precedence_over_system_path(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -31,6 +40,116 @@ class CliPathTests(unittest.TestCase):
             ):
                 app.extend_path()
                 self.assertEqual(app.resolve_cli("codex"), str(user_bin / "codex"))
+
+
+class ClaudeTests(unittest.TestCase):
+    def test_unrecognized_report_format_falls_back_to_control_request(self):
+        raw = run_with_cli("claude", """
+if "/usage" in sys.argv:
+    report = dict(rate_limits=dict(limits={"new_schema": True}))
+    print(json.dumps(dict(type="assistant", usage_report=report)))
+else:
+    payload = dict(rate_limits_available=True, rate_limits=dict(seven_day=dict(utilization=65)))
+    response = dict(subtype="success", response=payload)
+    print(json.dumps(dict(type="control_response", response=response)))
+""", app.fetch_claude)
+        window, = app.normalise_claude(raw)["windows"]
+        self.assertEqual(window["percent"], 65)
+
+    def test_unknown_credit_values_do_not_look_like_zero_spend_or_zero_budget(self):
+        extra = {"is_enabled": True, "used_credits": None, "monthly_limit": None}
+        self.assertIsNone(app.normalise_claude({"extra_usage": extra})["credits"])
+        extra["used_credits"] = 25
+        credits = app.normalise_claude({"extra_usage": extra})["credits"]
+        self.assertEqual(credits["used"], 0.25)
+        self.assertIsNone(credits["limit"])
+
+    def test_incomplete_report_falls_back_to_control_request(self):
+        raw = run_with_cli("claude", """
+if "/usage" in sys.argv:
+    report = dict(rate_limits=dict(limits=None, extra_usage=None))
+    print(json.dumps(dict(type="assistant", usage_report=report)))
+else:
+    assert json.loads(input())["request"]["subtype"] == "get_usage"
+    payload = dict(rate_limits_available=True, rate_limits=dict(five_hour=dict(utilization=37)))
+    response = dict(subtype="success", response=payload)
+    print(json.dumps(dict(type="control_response", response=response)))
+""", app.fetch_claude)
+        window, = app.normalise_claude(raw)["windows"]
+        self.assertEqual(window["percent"], 37)
+
+    def test_prefers_structured_usage_with_credits_and_scoped_limits(self):
+        raw = run_with_cli("claude", """
+assert "/usage" in sys.argv and "--no-session-persistence" in sys.argv
+assert "--safe-mode" in sys.argv
+print(json.dumps(dict(type="system", subtype="init")))
+limits = [dict(kind="weekly_scoped", percent=83,
+               scope=dict(model=dict(display_name="Opus"), surface=dict(display_name="Code")))]
+extra = dict(is_enabled=True, used_credits=125, monthly_limit=500, utilization=None)
+report = dict(rate_limits=dict(limits=limits, extra_usage=extra))
+print(json.dumps(dict(type="assistant", usage_report=report)))
+print(json.dumps(dict(type="result", subtype="success")))
+""", app.fetch_claude)
+        data = app.normalise_claude(raw)
+        window, = data["windows"]
+        self.assertEqual(window["tag"], "7d Opus · Code")
+        self.assertEqual(data["credits"]["used"], 1.25)
+        self.assertEqual(data["credits"]["percent"], 25)
+
+
+class CodexTests(unittest.TestCase):
+    def test_single_bucket_reply_after_an_unsolicited_notification(self):
+        raw = run_with_cli("codex", """
+init = json.loads(input())
+print(json.dumps(dict(id=init["id"], result={})), flush=True)
+input()
+request = json.loads(input())
+limits = dict(primary=dict(usedPercent=28, windowDurationMins=300))
+result = dict(rateLimits=limits, rateLimitsByLimitId={})
+print(json.dumps(dict(method="account/rateLimits/updated")))
+print(json.dumps(dict(id=request["id"], result=result)), flush=True)
+input()  # Keep the connection open like a real app-server.
+""", app.fetch_codex_live)
+        window, = app.normalise_codex(raw, 60)["windows"]
+        self.assertEqual(window["key"], "codex:primary")
+        self.assertEqual(window["percent"], 28)
+
+    def test_reads_all_buckets_once_after_handshake(self):
+        main = {"primary": {"usedPercent": 12, "windowDurationMins": 300}}
+        other = {"limitName": "Spark", "primary": {"usedPercent": 91, "windowDurationMins": 60}}
+        response = {
+            "rateLimits": main,
+            "rateLimitsByLimitId": {"codex": main, "spark": other},
+            "rateLimitResetCredits": {"availableCount": 2},
+        }
+        raw = run_with_cli("codex", f"""
+assert json.loads(input())["method"] == "initialize"
+print(json.dumps(dict(id=1, result={{}})), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+assert request["method"] == "account/rateLimits/read"
+print(json.dumps(dict(id=request["id"], result={response!r})), flush=True)
+""", app.fetch_codex_live)
+        data = app.normalise_codex(raw, 60)
+        self.assertEqual({w["tag"]: w["percent"] for w in data["windows"]},
+                         {"cx 5h": 12, "cx Spark 1h": 91})
+        self.assertEqual(len(data["windows"]), 2)
+        self.assertEqual(len({w["key"] for w in data["windows"]}), 2)
+        self.assertEqual(data["reset_credits"], 2)
+
+    def test_primary_can_be_weekly_in_live_and_cached_data(self):
+        for field in ("windowDurationMins", "window_minutes"):
+            with self.subTest(field=field):
+                data = app.normalise_codex({
+                    "limits": {"primary": {field: 10080, "usedPercent": 84}},
+                    "observed_at": 0,
+                    "live": field == "windowDurationMins",
+                }, 60)
+                window, = data["windows"]
+                self.assertEqual(window["tag"], "cx 7d")
+                self.assertEqual(window["name"], "7-Tage-Fenster")
+                self.assertFalse(window["is_session"])
+                self.assertEqual(window["alerting"], data["live"])
 
 
 if __name__ == "__main__":
