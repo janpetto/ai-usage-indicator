@@ -86,6 +86,54 @@ class CodexPathTests(unittest.TestCase):
             app.resolve_codex()
 
 
+class ClaudePathTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.bin = Path(directory.name) / "bin"
+        self.desktop = Path(directory.name) / "Claude" / "claude-code"
+        for patch in (
+            mock.patch.dict(os.environ, PATH=str(self.bin)),
+            mock.patch.object(app, "CLAUDE_DESKTOP_CLI_ROOT", self.desktop),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _executable(self, path, script="#!/bin/sh\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(script)
+        path.chmod(0o700)
+        return path
+
+    def test_cli_takes_precedence_over_desktop_app(self):
+        self._executable(self.desktop / "2.1.354" / "0c55" / "claude")
+        cli = self._executable(self.bin / "claude")
+        self.assertEqual(app.resolve_claude(), str(cli))
+
+    def test_picks_newest_desktop_version_numerically(self):
+        newest = self._executable(self.desktop / "2.1.100" / "0c55" / "claude")
+        self._executable(self.desktop / "2.1.99" / "ffff" / "claude")
+        (self.desktop / ".not-empty").mkdir()
+        self.assertEqual(app.resolve_claude(), str(newest))
+
+    def test_ignores_desktop_copy_that_is_not_executable(self):
+        usable = self._executable(self.desktop / "2.1.99" / "0c55" / "claude")
+        self._executable(self.desktop / "2.1.100" / "ffff" / "claude").chmod(0o600)
+        self.assertEqual(app.resolve_claude(), str(usable))
+
+    def test_reports_missing_claude(self):
+        with self.assertRaises(FileNotFoundError):
+            app.resolve_claude()
+
+    def test_logged_out_desktop_copy_is_named_by_full_path(self):
+        bundled = self._executable(self.desktop / "2.1.354" / "0c55" / "claude")
+        results = [_completed(NO_LIMITS), _completed(NO_LIMITS), _completed('{"loggedIn": false}')]
+        with mock.patch.object(app.subprocess, "run", side_effect=results):
+            with self.assertRaises(RuntimeError) as raised:
+                app.fetch_claude(5)
+        self.assertIn(f"{bundled} auth login", str(raised.exception))
+
+
 class ClaudeTests(unittest.TestCase):
     def test_unrecognized_report_format_falls_back_to_control_request(self):
         raw = run_with_cli("claude", """
@@ -194,6 +242,44 @@ print(json.dumps(dict(id=request["id"], result={response!r})), flush=True)
                 self.assertEqual(window["name"], "7-Tage-Fenster")
                 self.assertFalse(window["is_session"])
                 self.assertEqual(window["alerting"], data["live"])
+
+
+def _completed(stdout: str):
+    return mock.Mock(returncode=0, stdout=stdout, stderr="")
+
+
+NO_LIMITS = (
+    '{"type":"control_response","response":{"subtype":"success","request_id":"1",'
+    '"response":{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}}}\n'
+)
+
+
+class ClaudeFetchTests(unittest.TestCase):
+    def _fetch_with_auth_status(self, auth_stdout: str) -> str:
+        with (
+            mock.patch.object(app, "resolve_cli", return_value="claude"),
+            mock.patch.object(app.shutil, "which", return_value="claude"),
+            mock.patch.object(
+                app.subprocess,
+                "run",
+                side_effect=[_completed(NO_LIMITS), _completed(NO_LIMITS), _completed(auth_stdout)],
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                app.fetch_claude(5)
+        return str(raised.exception)
+
+    def test_logged_out_cli_asks_for_login(self):
+        message = self._fetch_with_auth_status('{"loggedIn": false, "authMethod": "none"}')
+        self.assertIn("claude auth login", message)
+
+    def test_logged_in_cli_without_limits_keeps_generic_message(self):
+        message = self._fetch_with_auth_status('{"loggedIn": true, "authMethod": "api_key"}')
+        self.assertIn("no rate limit data", message)
+
+    def test_unreadable_auth_status_keeps_generic_message(self):
+        message = self._fetch_with_auth_status("not json")
+        self.assertIn("no rate limit data", message)
 
 
 if __name__ == "__main__":

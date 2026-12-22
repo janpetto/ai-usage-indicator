@@ -15,7 +15,8 @@ credential:
 * **Claude Code** — runs the built-in `/usage` command in safe mode without
   saving a session. It reads `usage_report.rate_limits` from the assistant
   event. If the CLI can't provide a usable report, the indicator retries
-  with the older `get_usage` control request within the same timeout.
+  with the older `get_usage` control request within the same timeout. Uses the
+  `claude` CLI if installed, otherwise the copy downloaded by Claude Desktop.
 * **OpenAI Codex** — spawns `codex app-server` and calls `account/rateLimits/read`
   over JSON-RPC. Same deal: the CLI holds the credential, not this process. This
   reads all returned quota windows, the individual spend allowance and
@@ -148,13 +149,18 @@ gdbus call --session --dest org.kde.StatusNotifierWatcher \
 Figures missing next to the icon: the panel is dropping the label. Set
 `"panel_readout": "icon"` to move the worst one into the ring.
 
+Claude shows "nicht angemeldet": run the `auth login` command from the message.
+Without a `claude` CLI it contains the full path of the copy in
+`~/.config/Claude/claude-code/`.
+
 Codex shows "nicht angemeldet": sign in to ChatGPT Desktop, or run
 
 ```sh
 codex login
 ```
 
-Check the Claude report and the older fallback separately.
+Check the Claude report and the older fallback separately. If only Claude Desktop
+is installed, replace `claude` with the path of its copy.
 
 ```sh
 claude -p /usage --verbose --output-format stream-json --no-session-persistence --safe-mode \

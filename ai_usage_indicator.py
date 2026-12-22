@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -138,6 +140,36 @@ def resolve_codex() -> str:
     raise FileNotFoundError("codex nicht gefunden")
 
 
+# Claude Desktop downloads its own Claude Code here, one directory per version,
+# and removes old ones on update. So look it up again for every call.
+CLAUDE_DESKTOP_CLI_ROOT = Path(GLib.get_user_config_dir()) / "Claude" / "claude-code"
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
+def resolve_claude() -> str:
+    """Prefer the claude CLI, else the newest copy downloaded by Claude Desktop."""
+    try:
+        return resolve_cli("claude")
+    except FileNotFoundError:
+        pass
+    bundled = [
+        path
+        for path in CLAUDE_DESKTOP_CLI_ROOT.glob("*/**/claude")
+        if path.is_file() and os.access(path, os.X_OK)
+    ]
+    if not bundled:
+        raise FileNotFoundError("weder claude noch Claude Code aus Claude Desktop gefunden")
+
+    def recency(path: Path):
+        version = path.relative_to(CLAUDE_DESKTOP_CLI_ROOT).parts[0]
+        return _version_key(version), path.stat().st_mtime
+
+    return str(max(bundled, key=recency))
+
+
 def resolve_panel_readout(configured: str) -> str:
     """Decide whether the figures can live in the panel label."""
     if configured in ("label", "icon"):
@@ -261,7 +293,7 @@ def _claude_usage(timeout: float, *, legacy: bool) -> dict:
         else ["--no-session-persistence", "--safe-mode", "/usage"]
     )
     proc = subprocess.run(
-        [resolve_cli("claude"), "--print", "--verbose", "--output-format", "stream-json", *args],
+        [resolve_claude(), "--print", "--verbose", "--output-format", "stream-json", *args],
         input=CONTROL_REQUEST + "\n" if legacy else "",
         capture_output=True,
         text=True,
@@ -289,6 +321,12 @@ def _claude_usage(timeout: float, *, legacy: bool) -> dict:
                 raise RuntimeError(str(response.get("error", "control request rejected"))[:300])
             payload = response.get("response") or {}
             if not payload.get("rate_limits_available"):
+                if _claude_logged_in(timeout) is False:
+                    # The copy from Claude Desktop is not on PATH, so name it in full.
+                    cli = "claude" if shutil.which("claude") else shlex.quote(resolve_claude())
+                    raise RuntimeError(
+                        f"nicht angemeldet \u2014 `{cli} auth login` ausf\u00fchren"
+                    )
                 raise RuntimeError("no rate limit data (API key auth or third-party provider?)")
         else:
             continue
@@ -314,6 +352,27 @@ def fetch_claude(timeout: int) -> dict:
         return _claude_usage(timeout / 2, legacy=False)
     except (RuntimeError, subprocess.TimeoutExpired):
         return _claude_usage(max(0, deadline - time.monotonic()), legacy=True)
+
+
+def _claude_logged_in(timeout: float) -> bool | None:
+    """Ask `claude auth status` whether the CLI holds a usable login.
+
+    A logged-out CLI answers the usage request just like an API-key setup
+    (no rate limits), so this tells the two apart. None means unknown.
+    """
+    try:
+        proc = subprocess.run(
+            [resolve_claude(), "auth", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=str(Path.home()),
+        )
+        status = json.loads(proc.stdout)
+    except Exception:  # noqa: BLE001 - fall back to the generic message
+        return None
+    logged_in = status.get("loggedIn") if isinstance(status, dict) else None
+    return logged_in if isinstance(logged_in, bool) else None
 
 
 class CodexAuthError(RuntimeError):
