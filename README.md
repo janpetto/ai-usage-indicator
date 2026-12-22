@@ -19,7 +19,8 @@ credential:
 * **OpenAI Codex** — spawns `codex app-server` and calls `account/rateLimits/read`
   over JSON-RPC. Same deal: the CLI holds the credential, not this process. This
   reads all returned quota windows, the individual spend allowance and
-  available limit resets when reported. Requires `codex login` once.
+  available limit resets when reported. Uses the `codex` CLI if installed,
+  otherwise the copy bundled with ChatGPT Desktop. Sign in once with either.
   When the live request fails the indicator falls back to the
   `rate_limits` snapshots Codex writes into `~/.codex/sessions/**/*.jsonl`, which
   are only as fresh as your last Codex session. Data older than
@@ -147,7 +148,7 @@ gdbus call --session --dest org.kde.StatusNotifierWatcher \
 Figures missing next to the icon: the panel is dropping the label. Set
 `"panel_readout": "icon"` to move the worst one into the ring.
 
-Codex shows "nicht angemeldet":
+Codex shows "nicht angemeldet": sign in to ChatGPT Desktop, or run
 
 ```sh
 codex login
