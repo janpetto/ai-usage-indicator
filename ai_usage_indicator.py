@@ -289,6 +289,10 @@ def _claude_usage(timeout: float, *, legacy: bool) -> dict:
                 raise RuntimeError(str(response.get("error", "control request rejected"))[:300])
             payload = response.get("response") or {}
             if not payload.get("rate_limits_available"):
+                if _claude_logged_in(timeout) is False:
+                    raise RuntimeError(
+                        "nicht angemeldet \u2014 `claude auth login` ausf\u00fchren"
+                    )
                 raise RuntimeError("no rate limit data (API key auth or third-party provider?)")
         else:
             continue
@@ -314,6 +318,27 @@ def fetch_claude(timeout: int) -> dict:
         return _claude_usage(timeout / 2, legacy=False)
     except (RuntimeError, subprocess.TimeoutExpired):
         return _claude_usage(max(0, deadline - time.monotonic()), legacy=True)
+
+
+def _claude_logged_in(timeout: float) -> bool | None:
+    """Ask `claude auth status` whether the CLI holds a usable login.
+
+    A logged-out CLI answers the usage request just like an API-key setup
+    (no rate limits), so this tells the two apart. None means unknown.
+    """
+    try:
+        proc = subprocess.run(
+            [resolve_cli("claude"), "auth", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=str(Path.home()),
+        )
+        status = json.loads(proc.stdout)
+    except Exception:  # noqa: BLE001 - fall back to the generic message
+        return None
+    logged_in = status.get("loggedIn") if isinstance(status, dict) else None
+    return logged_in if isinstance(logged_in, bool) else None
 
 
 class CodexAuthError(RuntimeError):

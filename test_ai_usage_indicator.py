@@ -196,5 +196,42 @@ print(json.dumps(dict(id=request["id"], result={response!r})), flush=True)
                 self.assertEqual(window["alerting"], data["live"])
 
 
+def _completed(stdout: str):
+    return mock.Mock(returncode=0, stdout=stdout, stderr="")
+
+
+NO_LIMITS = (
+    '{"type":"control_response","response":{"subtype":"success","request_id":"1",'
+    '"response":{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}}}\n'
+)
+
+
+class ClaudeFetchTests(unittest.TestCase):
+    def _fetch_with_auth_status(self, auth_stdout: str) -> str:
+        with (
+            mock.patch.object(app, "resolve_cli", return_value="claude"),
+            mock.patch.object(
+                app.subprocess,
+                "run",
+                side_effect=[_completed(NO_LIMITS), _completed(NO_LIMITS), _completed(auth_stdout)],
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                app.fetch_claude(5)
+        return str(raised.exception)
+
+    def test_logged_out_cli_asks_for_login(self):
+        message = self._fetch_with_auth_status('{"loggedIn": false, "authMethod": "none"}')
+        self.assertIn("claude auth login", message)
+
+    def test_logged_in_cli_without_limits_keeps_generic_message(self):
+        message = self._fetch_with_auth_status('{"loggedIn": true, "authMethod": "api_key"}')
+        self.assertIn("no rate limit data", message)
+
+    def test_unreadable_auth_status_keeps_generic_message(self):
+        message = self._fetch_with_auth_status("not json")
+        self.assertIn("no rate limit data", message)
+
+
 if __name__ == "__main__":
     unittest.main()
