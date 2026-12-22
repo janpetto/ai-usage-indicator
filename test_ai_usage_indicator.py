@@ -42,6 +42,50 @@ class CliPathTests(unittest.TestCase):
                 self.assertEqual(app.resolve_cli("codex"), str(user_bin / "codex"))
 
 
+class CodexPathTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for patch in (
+            mock.patch.dict(os.environ, PATH=str(self.bin)),
+            mock.patch.object(app, "CHATGPT_DESKTOP_ROOTS", ()),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _executable(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o700)
+        return path
+
+    def _install_desktop_app(self):
+        launcher = self._executable(self.root / "custom" / "app" / "codex-launcher")
+        (self.bin / "chatgpt").symlink_to(launcher)
+        return self._executable(launcher.parent / "resources" / "codex")
+
+    def test_cli_takes_precedence_over_desktop_app(self):
+        self._install_desktop_app()
+        cli = self._executable(self.bin / "codex")
+        self.assertEqual(app.resolve_codex(), str(cli))
+
+    def test_follows_launcher_to_desktop_app_in_any_location(self):
+        bundled = self._install_desktop_app()
+        self.assertEqual(app.resolve_codex(), str(bundled))
+
+    def test_finds_desktop_app_in_known_root_without_launcher(self):
+        bundled = self._executable(self.root / "known" / "resources" / "codex")
+        with mock.patch.object(app, "CHATGPT_DESKTOP_ROOTS", (self.root / "known",)):
+            self.assertEqual(app.resolve_codex(), str(bundled))
+
+    def test_reports_missing_codex(self):
+        with self.assertRaises(FileNotFoundError):
+            app.resolve_codex()
+
+
 class ClaudeTests(unittest.TestCase):
     def test_unrecognized_report_format_falls_back_to_control_request(self):
         raw = run_with_cli("claude", """

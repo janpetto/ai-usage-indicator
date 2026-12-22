@@ -118,6 +118,26 @@ def resolve_cli(name: str) -> str:
     return found
 
 
+# Roots used by the official deb, rpm and Arch packages, and by the community
+# codex-desktop build. Other locations are found through the launcher on PATH.
+CHATGPT_DESKTOP_ROOTS = (Path("/usr/lib/chatgpt"), Path("/opt/codex-desktop"))
+
+
+def resolve_codex() -> str:
+    """Prefer the codex CLI, else the copy bundled with ChatGPT Desktop."""
+    try:
+        return resolve_cli("codex")
+    except FileNotFoundError:
+        pass
+    launchers = filter(None, map(shutil.which, ("chatgpt", "codex-desktop")))
+    roots = [Path(launcher).resolve().parent for launcher in launchers]
+    for root in (*roots, *CHATGPT_DESKTOP_ROOTS):
+        bundled = root / "resources" / "codex"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
+    raise FileNotFoundError("codex nicht gefunden")
+
+
 def resolve_panel_readout(configured: str) -> str:
     """Decide whether the figures can live in the panel label."""
     if configured in ("label", "icon"):
@@ -348,7 +368,7 @@ def fetch_codex_live(timeout: int) -> dict:
     by other clients on the same account (Pi, for instance) is included.
     """
     proc = subprocess.Popen(
-        [resolve_cli("codex"), "app-server"],
+        [resolve_codex(), "app-server"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -821,10 +841,10 @@ class UsageIndicator:
                     # Expected when the Codex CLI has never been logged in on this
                     # machine, or its refresh token expired. Fall back to the logs.
                     snapshot["codex_hint"] = (
-                        "nicht angemeldet \u2014 `codex login` f\u00fcr Live-Werte"
+                        "nicht angemeldet \u2014 `codex login` oder in ChatGPT Desktop anmelden"
                     )
                 except FileNotFoundError:
-                    snapshot["codex_hint"] = "codex nicht installiert"
+                    snapshot["codex_hint"] = "weder codex noch ChatGPT Desktop gefunden"
                 except Exception as exc:  # noqa: BLE001
                     snapshot["codex_hint"] = f"Live-Abfrage fehlgeschlagen: {exc}"
 
